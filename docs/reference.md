@@ -14,11 +14,38 @@ Reference documentation for the Laravel queue driver: configuration, usage, topo
 
 For everyday tasks, see [Using Rabbit RS with Laravel](usage.md). This page is the reference for the driver's API and runtime behaviour: dispatching, consuming, events, the job class, and Horizon.
 
-**Known limitation:** A job may be acknowledged when Laravel's failed-job
-provider throws or its `JobFailed` event does not reach the provider. In those
-cases a failed-job record is not guaranteed. The provider-failure case has been
-reproduced with a real broker; see the [audit evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
-for the tested scope and remaining work.
+### Failed-job persistence
+
+When a job exhausts its attempts, Rabbit RS waits until Laravel's synchronous
+`JobFailed` listener records it through `queue.failer` before acknowledging the
+delivery. The provider must implement Laravel's `FailedJobProviderInterface`
+and return a nonempty identifier from `log()` only after it has stored the record.
+A null provider, deferred or
+stopped failure event, provider exception, or any open Laravel database
+transaction prevents acknowledgement. The transaction check is conservative:
+even an unrelated open connection prevents acknowledgement. Custom consumers
+that call `fail()` must arrange synchronous failed-job logging as well.
+Laravel's bounded file failed-job provider is not supported for terminal
+settlement: another worker can evict a record before acknowledgement. Use a
+database or another provider with suitable persistence guarantees. The file
+provider may still write the record, but the delivery stays unacknowledged.
+
+The failed delivery remains unacknowledged on its consumer channel. The worker
+reports an exception and may stop receiving jobs when its prefetch window fills;
+it does not retry failed-job storage on that channel. Restore storage, then
+restart the affected worker to return the delivery to RabbitMQ. A redelivery
+whose UUID is already in `failed_jobs` can cause a duplicate-key error and stay
+unacknowledged; reconcile the existing record and the delivery before retrying.
+The driver does not treat a potentially stale replica read as proof of identity.
+
+Unacknowledged does not mean permanently retained. Consumer timeouts and worker
+or connection restarts can redeliver the message, and broker delivery limits
+can eventually dead-letter or discard it. Configure and monitor a dead-letter
+destination and its own durability guarantees; RabbitMQ quorum queues have a
+default delivery limit even when this driver's `delivery_limit` is `null`.
+Failures in custom providers or stores outside Laravel's database manager have
+their own durability and transaction semantics. See the [broker evidence](https://github.com/Goopil/php-rabbit-rs/blob/main/docs/audit/2026-11-25-real-broker-evidence.md)
+for the tested scenarios.
 
 ### Dispatching jobs
 
@@ -41,7 +68,12 @@ ProcessOrder::dispatch($order)->onQueue('orders.high');
 ProcessOrder::dispatch($order)->delay(now()->addMinutes(5));
 ```
 
-Delayed jobs use the configured delay mode: `auto` checks for the `rabbitmq_delayed_message_exchange` plugin at connection compile time and publishes through the `x-delayed-message` exchange only when present (otherwise it degrades to `ttl` bucket queues), `plugin` refuses the delayed publish loudly when the configured probe proves the plugin absent, and `ttl` uses bucketed TTL queues. See [Topology — Delay routing](#delay-routing).
+Delayed jobs use the configured delay mode. In Laravel, `auto` probes for the
+`rabbitmq_delayed_message_exchange` plugin and uses TTL buckets if the plugin
+is absent or cannot be verified. Explicit `ttl` selects those buckets directly.
+The raw native extension resolves `auto` to the plugin without this Laravel
+probe. A publisher confirmation does not guarantee eventual delayed delivery;
+see [Topology — Delay routing](#delay-routing).
 
 #### Dispatch in bulk
 
@@ -173,7 +205,57 @@ Bulk publishing sends the immediate jobs through `publishBatch` in chunks that r
 
 Bulk publication can have **partial success**: if a chunk fails after earlier chunks were published, those publications are not rolled back and may already have been delivered. A new `bulk()` call normally creates new Laravel payload UUIDs and can publish those jobs again with different `message_id` values. Give each business operation a durable identifier that is reused for retries and differs for separate operations. Recovery replay of the same prepared publication retains its original `message_id`.
 
-Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback (chunked the same way at commit time).
+An exception does not provide a per-job success list. A failed chunk may have
+an ambiguous outcome: some publications may have reached RabbitMQ even though
+the call did not return successfully. Retrying that chunk, as well as earlier
+chunks, can therefore produce duplicates. Persist the business identifier
+with the work before dispatch and make the consumer's side effects idempotent;
+do not use payload equality as an identity because separate jobs can contain
+identical data.
+
+For object jobs, Laravel's payload hook can also reuse a persisted UUID as
+the message ID on each new dispatch. For example, store a different UUID for
+each logical job before dispatch, restore it when rebuilding the job after a
+failure, and install this hook before any other payload hook that reads or
+changes `uuid`:
+
+```php
+use Illuminate\Queue\Queue as LaravelQueue;
+use Illuminate\Support\Str;
+
+LaravelQueue::createPayloadUsing(static function ($connection, $queue, array $payload): array {
+    $job = $payload['data']['command'] ?? null;
+    // Use the name of your queue connection, including a Horizon connection if applicable.
+    if ($connection !== 'rabbit-rs' || ! $job instanceof ProcessOrder) {
+        return [];
+    }
+
+    if (! Str::isUuid($job->messageId)) {
+        throw new InvalidArgumentException('A valid persisted message UUID is required.');
+    }
+
+    return ['uuid' => $job->messageId];
+});
+```
+
+`ProcessOrder::$messageId` here is the UUID stored with that particular job,
+not a value generated in its constructor on every retry. Its original UUID
+is visible to later hooks, Horizon, and Rabbit RS. Do not let a later payload
+hook replace `uuid`: doing so changes the published ID and can make earlier
+observers disagree with it. Invalid UUIDs must be rejected before publishing:
+otherwise the driver generates a different message ID. This hook is global to
+Laravel's queues; replace `rabbit-rs` in the example with your actual connection
+name (for example, your Horizon connection), and scope it to the intended job
+classes. It does not deduplicate deliveries or make a partial batch atomic;
+consumers still need durable idempotency, and the application must persist the
+UUID and work together before dispatch. String jobs do not expose a per-job
+object to this hook.
+
+Jobs marked `dispatchAfterCommit` are deferred to the transaction commit callback
+(chunked the same way at commit time). The immediate return value does not
+report their message IDs, and a callback failure after the database commit does
+not roll the transaction back. Use a durable outbox when recovery of the intent
+to dispatch must survive a process crash or a failed post-commit callback.
 
 #### pop
 
@@ -318,6 +400,14 @@ limits and native `max_attempts` values above the reported count may never be
 reached. Do not rely on these limits to stop an immediate-requeue loop on a
 classic queue. For a broker-enforced delivery limit, use a quorum queue with
 `delivery_limit` and a configured dead-letter destination.
+
+The resolver takes the larger of the application and broker counts; it does
+not add them. After a delayed republication, an application count can therefore
+mask subsequent broker redeliveries, including on quorum queues. For example,
+an application count of 5 and a broker failed-delivery count of 1 resolve to 5,
+not 6. A configured quorum `delivery_limit` applies to the broker's count for
+that queue; do not assume it represents a total across every delayed
+republication. This limitation also affects Laravel and native attempt limits.
 
 ### Worker lifecycle
 
@@ -1102,6 +1192,15 @@ When a message exceeds `delivery_limit`, RabbitMQ dead-letters it to the configu
 
 Rabbit RS supports delayed message delivery via two strategies, selected by the `delay.mode` setting.
 
+**Reliability limitation:** A publisher confirmation accepts the delayed
+publication; it does not confirm its eventual delivery to the destination.
+Experiments with a temporarily missing binding did not meet the delivery
+acceptance test for plugin or TTL mode, including TTL with an at-least-once
+dead-letter policy. Applications requiring durable delayed delivery need a
+separate durable mechanism that verifies delivery to the destination. An outbox
+alone does not confirm the later routing or dead-letter transfer.
+See the [broker evidence](../../../docs/audit/2026-11-25-real-broker-evidence.md).
+
 #### Auto (default)
 
 ```php
@@ -1163,7 +1262,7 @@ TTL mode uses a set of bounded delay queues with `x-message-ttl` and dead-letter
 - Delays are rounded **up** to the nearest bucket to ensure a job is never delivered before its deadline
 - Each bucket has a TTL queue with `x-dead-letter-exchange` pointing back to the original destination
 - TTL queues are declared lazily on first use and have a queue expiry (`x-expires`) to avoid unbounded topology growth
-- The queue expiry is set to `max_bucket_delay + queue_expiry_margin` seconds
+- Each queue expiry is set to that bucket's delay plus `queue_expiry_margin` seconds
 
 For example, with buckets `[1, 5, 30, 120]`:
 - A 3-second delay → bucket `5` (5-second TTL queue)
@@ -1191,14 +1290,15 @@ What this means for timing:
 - **The bucket is a floor, not a ceiling.** Quorum queues expire TTL messages
   lazily: on an idle broker the message can sit in the bucket queue past its
   TTL until the queue turns again, so the release delay can exceed the bucket
-  by an unbounded amount. Only `delay.mode=plugin` — which requires the
-  `rabbitmq_delayed_message_exchange` broker plugin — routes each message
-  through the `x-delayed-message` exchange at the exact requested delay.
-- **In-flight delayed jobs are protected from bucket-queue deletion.** The
-  connection periodically re-declares its live bucket queues (`DelayKeepAlive`,
-  issue #211), so the `x-expires` idleness window cannot delete a queue that
-  still holds messages. The unbounded wait above stays broker lazy-TTL
-  semantics — a late release, never a silent loss.
+  by an unbounded amount. Plugin mode requests the individual message delay,
+  but delivery timing also depends on the broker and destination.
+- **Bucket expiry remains a reliability risk.** On RabbitMQ 4.2.9, a quorum
+  queue expired despite repeated passive or active redeclarations. In a separate
+  delayed-transfer experiment, one message was still counted in the source a
+  second before its deletion, with an empty destination afterwards. The sample
+  was not atomic at deletion. Do not rely on the connection's periodic
+  redeclaration to protect delayed messages, including when clients are stopped
+  or bucket configuration changes. See the [broker evidence](../../../docs/audit/2026-11-25-real-broker-evidence.md).
 - **Bucket granularity is the tuning knob** (`delay.buckets`): add
   intermediate buckets to tighten quantization, at the cost of one more
   declared queue per bucket.
